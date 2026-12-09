@@ -51,7 +51,8 @@ class RsService(Client):
 	summaries={p: SummaryAll(p) for p in (
 		"/Capabilities/HasAcPassthroughSupport",
 		"/Ac/In/1/CurrentLimitIsAdjustable",
-		"/Ac/In/2/CurrentLimitIsAdjustable")}
+		"/Ac/In/2/CurrentLimitIsAdjustable",
+		"/Ess/EnergyMeterInUse")}
 	# Any item set
 	summaries.update({p: SummaryAny(p) for p in (
 		"/Ess/Sustain",)})
