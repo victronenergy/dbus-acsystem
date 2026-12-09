@@ -9,7 +9,8 @@ FILES = \
 LIBS = \
 	ext/aiovelib/aiovelib/client.py \
 	ext/aiovelib/aiovelib/localsettings.py \
-	ext/aiovelib/aiovelib/service.py
+	ext/aiovelib/aiovelib/service.py \
+	ext/libpowerguard/aiovelib/powerguard.py
 
 help:
 	@echo "The following make targets are available"

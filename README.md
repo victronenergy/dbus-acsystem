@@ -69,6 +69,32 @@ List of paths:
                                Ignore AC-in on all units in the system.
 ```
 
+## PowerGuard
+The [PowerGuard API](https://github.com/victronenergy/libpowerguard) is
+published on each acsystem service, see that repository for the paths.
+
+```
+/PowerGuard/Consumption/...  <--- Applied to /Ess/AcPowerConsumeLimit
+/PowerGuard/Production/...   <--- Applied to /Ess/AcPowerFeedInLimit
+```
+
+A direction is only published when every unit in the system has the matching
+limit path, with one `Ac/Lx/Current` path for each phase of the system. It
+appears once `/Ac/NumberOfPhases` is known.
+
+The limit is applied at the metering point, so every unit gets the whole
+limit, not a share of it. When both are set, the most restrictive of the power
+limit and the current limits is used. A current limit is converted to power
+using the AC input voltage of its phase (230 V if not measured), and the most
+restricted phase is applied to all phases:
+`min(Ix * Vx) * number of phases`.
+
+When the direction is inactive, or no limit is set, the path on the units is
+invalidated.
+
+The units invalidate these paths when they are not rewritten within 60s, so an
+active limit is rewritten every 20s.
+
 ## Alarms
 ```
 /Alarms/GridLost          <--- Grid was lost by at least one of the units

@@ -4,6 +4,7 @@ VERSION = "0.47"
 
 import sys
 import os
+import time
 import asyncio
 import logging
 from argparse import ArgumentParser
@@ -25,12 +26,28 @@ from aiovelib.service import IntegerItem, TextItem, DoubleItem
 from aiovelib.client import Monitor
 from aiovelib.localsettings import Setting, SETTINGS_SERVICE
 
+# libpowerguard
+sys.path.insert(1, os.path.join(os.path.dirname(__file__), 'ext', 'libpowerguard', 'aiovelib'))
+from powerguard import PowerGuard, Config, DirectionConfig, Direction, LIMIT_UNSET
+
 # local
 from rsservice import RsService
 from settings import SettingsMonitor
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+
+# Path on the multi that applies the PowerGuard limit of each direction
+POWERGUARD_LIMIT_PATHS = {
+	Direction.CONSUMPTION: "/Ess/AcPowerConsumeLimit",
+	Direction.PRODUCTION: "/Ess/AcPowerFeedInLimit",
+}
+
+# The units invalidate the limit paths when they are not rewritten within 60s
+POWERGUARD_REFRESH_INTERVAL = 20
+
+# Used to convert current limits to power when no AC-in voltage is measured
+NOMINAL_VOLTAGE = 230.0
 
 def safe_add(*args):
 	args = [x for x in args if x is not None]
@@ -92,6 +109,13 @@ class Service(_Service):
 		self.systeminstance = service.systeminstance
 		self.subservices = { service }
 		self.settings = None
+
+		# PowerGuard paths are published by update_powerguard(), once the
+		# number of phases is known.
+		self.powerguard = PowerGuard(self)
+		self._powerguard_phases = dict.fromkeys(Direction, 0)
+		self._powerguard_limits = dict.fromkeys(Direction) # None = no limit
+		self._powerguard_written = dict.fromkeys(Direction, time.monotonic())
 
 		# Compulsory paths
 		self.add_item(IntegerItem("/ProductId", None))
@@ -202,6 +226,9 @@ class Service(_Service):
 		self.update_capabilities()
 		for p, s in RsService.summaries.items():
 			self.add_item(s.make_item(p, s.initial(service.get_value(p))))
+
+		# Clear limits left behind on the unit, nothing is limiting yet
+		self._push_powerguard_limits(service)
 
 	def _set_setting(self, setting, _min, _max, v):
 		if _min <= v <= _max:
@@ -342,17 +369,99 @@ class Service(_Service):
 				s.set_value_async(path, v)
 		return True
 
+	def update_powerguard(self):
+		""" Publish the PowerGuard paths of each direction that every unit
+		    can limit, with a current path for each phase of the system. """
+		phases = self.get_item("/Ac/NumberOfPhases").value or 0
+		counts = {d: phases if self.subservices and all(
+				s.seen(p) for s in self.subservices) else 0
+			for d, p in POWERGUARD_LIMIT_PATHS.items()}
+		if counts == self._powerguard_phases:
+			return
+
+		self._powerguard_phases = counts
+		self.powerguard.configure(Config(
+			consumption=DirectionConfig(counts[Direction.CONSUMPTION],
+				self._powerguard_changed),
+			production=DirectionConfig(counts[Direction.PRODUCTION],
+				self._powerguard_changed)))
+
+		# Dropped phases or directions may change the limit
+		for d in Direction:
+			self._apply_powerguard_limit(d, self.powerguard.limits(d))
+
+	def refresh_powerguard(self):
+		""" Rewrite the limits before the units time them out. """
+		now = time.monotonic()
+		for d, limit in self._powerguard_limits.items():
+			if limit is None:
+				continue # Invalid stays invalid
+			if now - self._powerguard_written[d] >= POWERGUARD_REFRESH_INTERVAL:
+				for s in self.subservices:
+					self._push_powerguard_limits(s, d)
+				self._powerguard_written[d] = now
+
+	def _powerguard_changed(self, direction, field, proposed):
+		if any(v < 0 and v != LIMIT_UNSET
+				for v in [proposed.power] + proposed.current):
+			return False
+		self._apply_powerguard_limit(direction, proposed)
+		return True
+
+	def _phase_voltage(self, phase):
+		for inp in range(1, 3):
+			if v := self.get_item(f"/Ac/In/{inp}/L{phase}/V").value:
+				return v
+		return NOMINAL_VOLTAGE
+
+	def _powerguard_limit(self, direction, limits):
+		""" The power limit to apply for `limits`, None for no limit. The
+		    current limit of the most restricted phase is applied to every
+		    phase, so a balanced load stays within it. """
+		if not limits.active:
+			return None
+
+		candidates = []
+		if limits.power != LIMIT_UNSET:
+			candidates.append(limits.power)
+
+		phases = self._powerguard_phases[direction]
+		perphase = [c * self._phase_voltage(i + 1)
+			for i, c in enumerate(limits.current[:phases]) if c != LIMIT_UNSET]
+		if perphase:
+			candidates.append(min(perphase) * phases)
+
+		return min(candidates) if candidates else None
+
+	def _apply_powerguard_limit(self, direction, limits):
+		""" Every unit gets the whole limit, it is applied at the metering
+		    point, not split between units. """
+		self._powerguard_limits[direction] = self._powerguard_limit(
+			direction, limits)
+		for s in self.subservices:
+			self._push_powerguard_limits(s, direction)
+		self._powerguard_written[direction] = time.monotonic()
+
+	def _push_powerguard_limits(self, service, *directions):
+		for d in directions or Direction:
+			# None invalidates the path on the unit
+			service.set_value_async(POWERGUARD_LIMIT_PATHS[d],
+				self._powerguard_limits[d])
+
 	def add_service(self, service):
 		self.subservices.add(service)
 		self.update_capabilities()
 		self.update_summaries()
 		self._add_device_info(service)
+		self._push_powerguard_limits(service)
+		self.update_powerguard()
 
 	def remove_service(self, service):
 		self.subservices.discard(service)
 		self.update_capabilities()
 		self.update_summaries()
 		self._remove_device_info(service)
+		self.update_powerguard()
 
 	async def wait_for_settings(self):
 		""" Attempt a connection to localsettings. """
@@ -485,63 +594,69 @@ class SystemMonitor(Monitor):
 	def leaders(self):
 		return iter(s.result() for s in self._leaders.values() if s.done())
 
+def calculate(leader):
+	""" Sum power and current values over all units in the system. """
+	values = defaultdict(lambda: None)
+	for service in leader.subservices:
+		# DC values
+		values[p] = safe_max(values[p := "/Dc/0/Voltage"], service.voltage)
+		values[p] = safe_min(values[p := "/Soc"], service.soc)
+		values[p] = safe_add(values[p := "/Dc/0/Power"], service.power)
+		values[p] = safe_add(values[p := "/Dc/0/Current"], service.current)
+
+		for phase in range(1, 4):
+			for inp in range(1, 3):
+				a = f"/Ac/In/{inp}/P"
+				b = f"/Ac/In/{inp}/L{phase}/"
+				for p in (b + "P", b + "I"):
+					values[p] = safe_add(values[p], service.get_value(p))
+				p = b + "P"
+				values[a] = safe_add(values[a], service.get_value(p))
+
+				for p in (b + "V", b + "F"):
+					values[p] = safe_first(values[p], service.get_value(p))
+
+			b = f"/Ac/Out/L{phase}/"
+			for p in (b + "P", b + "I"):
+				values[p] = safe_add(values[p], service.get_value(p))
+				values["/Ac/Out/P"] = safe_add(values["/Ac/Out/P"],
+					service.get_value(p))
+
+			for p in (b + "V", b + "F"):
+				values[p] = safe_first(values[p], service.get_value(p))
+
+	# Number of inputs/phases
+	has_input1 = any(values[f"/Ac/In/1/L{x}/P"] is not None 
+		for x in range (1, 4))
+	has_input2 = any(values[f"/Ac/In/2/L{x}/P"] is not None 
+		for x in range (1, 4))
+	values["/Ac/NumberOfAcInputs"] = int(has_input1) + int (has_input2)
+
+	# Number of phases, we will use the outputs to detect that
+	values["/Ac/NumberOfPhases"] = sum(int(values[f"/Ac/Out/L{x}/P"] is not None) for x in range(1, 4))
+
+	# Determine the active input. This value is 0, 1 or 240. Until
+	# we get the Quattro-RS, 1 is not possible, so this is 0 or 240.
+	# To keep this simple, use the maximum number reported. If the
+	# value is invalid, assume it is disconnected. This is so that
+	# dbus-generator does not think there is a communication problem.
+	p = "/Ac/ActiveIn/ActiveInput"
+	try:
+		values[p] = max(s.get_value(p) for s in leader.subservices)
+	except (TypeError, ValueError):
+		values[p] = 0xF0 # disconnected
+
+	with leader as s:
+		for p, v in values.items():
+			s[p] = v
+
+	leader.update_powerguard()
+	leader.refresh_powerguard()
+
 async def calculation_loop(monitor):
 	while True:
 		for leader in monitor.leaders:
-			# Sum power and current values over all units in the system
-			values = defaultdict(lambda: None)
-			for service in leader.subservices:
-				# DC values
-				values[p] = safe_max(values[p := "/Dc/0/Voltage"], service.voltage)
-				values[p] = safe_min(values[p := "/Soc"], service.soc)
-				values[p] = safe_add(values[p := "/Dc/0/Power"], service.power)
-				values[p] = safe_add(values[p := "/Dc/0/Current"], service.current)
-
-				for phase in range(1, 4):
-					for inp in range(1, 3):
-						a = f"/Ac/In/{inp}/P"
-						b = f"/Ac/In/{inp}/L{phase}/"
-						for p in (b + "P", b + "I"):
-							values[p] = safe_add(values[p], service.get_value(p))
-						p = b + "P"
-						values[a] = safe_add(values[a], service.get_value(p))
-
-						for p in (b + "V", b + "F"):
-							values[p] = safe_first(values[p], service.get_value(p))
-
-					b = f"/Ac/Out/L{phase}/"
-					for p in (b + "P", b + "I"):
-						values[p] = safe_add(values[p], service.get_value(p))
-						values["/Ac/Out/P"] = safe_add(values["/Ac/Out/P"],
-							service.get_value(p))
-
-					for p in (b + "V", b + "F"):
-						values[p] = safe_first(values[p], service.get_value(p))
-
-			# Number of inputs/phases
-			has_input1 = any(values[f"/Ac/In/1/L{x}/P"] is not None 
-				for x in range (1, 4))
-			has_input2 = any(values[f"/Ac/In/2/L{x}/P"] is not None 
-				for x in range (1, 4))
-			values["/Ac/NumberOfAcInputs"] = int(has_input1) + int (has_input2)
-
-			# Number of phases, we will use the outputs to detect that
-			values["/Ac/NumberOfPhases"] = sum(int(values[f"/Ac/Out/L{x}/P"] is not None) for x in range(1, 4))
-
-			# Determine the active input. This value is 0, 1 or 240. Until
-			# we get the Quattro-RS, 1 is not possible, so this is 0 or 240.
-			# To keep this simple, use the maximum number reported. If the
-			# value is invalid, assume it is disconnected. This is so that
-			# dbus-generator does not think there is a communication problem.
-			p = "/Ac/ActiveIn/ActiveInput"
-			try:
-				values[p] = max(s.get_value(p) for s in leader.subservices)
-			except (TypeError, ValueError):
-				values[p] = 0xF0 # disconnected
-
-			with leader as s:
-				for p, v in values.items():
-					s[p] = v
+			calculate(leader)
 
 		await asyncio.sleep(1)
 
