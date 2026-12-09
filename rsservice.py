@@ -111,7 +111,8 @@ class RsService(Client):
 		"/Ess/DisableFeedIn", "/Ess/UseInverterPowerSetpoint",
 		"/Ess/BatteryDischargeSetpoint",
 		"/Pv/L1/AcCoupledPower", "/Pv/L2/AcCoupledPower",
-		"/Pv/L3/AcCoupledPower"
+		"/Pv/L3/AcCoupledPower",
+		"/Ess/AcPowerConsumeLimit", "/Ess/AcPowerFeedInLimit",
 	}.union(synchronised_paths).union(alarm_settings).union(summaries)
 
 	def __init__(self, *args, **kwargs):

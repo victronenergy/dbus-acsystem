@@ -1,3 +1,7 @@
 [submodule "ext/aiovelib"]
 	path = ext/aiovelib
 	url = https://github.com/victronenergy/aiovelib.git
+[submodule "ext/libpowerguard"]
+	path = ext/libpowerguard
+	url = https://github.com/victronenergy/libpowerguard.git
+	branch = ncitoleux/aiovelib
