@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 
-VERSION = "0.47"
+VERSION = "0.48"
 
 import sys
 import os
