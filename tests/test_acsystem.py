@@ -87,3 +87,26 @@ async def test_energy_meter_in_use_needs_all_units(monkeypatch):
 	await monitor.add_service(MULTI + "2", dict(build_unit_values(instance=1),
 		**{"/Devices/0/Nad": 2}))
 	assert leader.get_item("/Ess/EnergyMeterInUse").value == 0
+
+
+async def test_energy_meter_enable_needs_all_units(monkeypatch):
+	patch_settings(monkeypatch)
+
+	monitor = await MockSystemMonitor.create(FakeBus(), make_bus)
+	await monitor.add_service(MULTI + "0", dict(build_unit_values(instance=1),
+		**{"/Settings/EnergyMeterEnable": 1, "/Devices/0/Nad": 0}))
+	leader = monitor.get_leader(1)
+	assert leader.get_item("/Settings/EnergyMeterEnable").value == 1
+
+	# A unit without the meter enabled makes the system report 0
+	await monitor.add_service(MULTI + "1", dict(build_unit_values(instance=1),
+		**{"/Settings/EnergyMeterEnable": 0, "/Devices/0/Nad": 1}))
+	assert leader.get_item("/Settings/EnergyMeterEnable").value == 0
+
+	monitor.update_service(MULTI + "1", {"/Settings/EnergyMeterEnable": 1})
+	assert leader.get_item("/Settings/EnergyMeterEnable").value == 1
+
+	# So does a unit that doesn't publish the path
+	await monitor.add_service(MULTI + "2", dict(build_unit_values(instance=1),
+		**{"/Devices/0/Nad": 2}))
+	assert leader.get_item("/Settings/EnergyMeterEnable").value == 0

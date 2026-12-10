@@ -52,7 +52,8 @@ class RsService(Client):
 		"/Capabilities/HasAcPassthroughSupport",
 		"/Ac/In/1/CurrentLimitIsAdjustable",
 		"/Ac/In/2/CurrentLimitIsAdjustable",
-		"/Ess/EnergyMeterInUse")}
+		"/Ess/EnergyMeterInUse",
+		"/Settings/EnergyMeterEnable")}
 	# Any item set
 	summaries.update({p: SummaryAny(p) for p in (
 		"/Ess/Sustain",)})

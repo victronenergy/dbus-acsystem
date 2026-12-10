@@ -42,6 +42,9 @@ List of paths:
 /Settings/AlarmLevel/...      <--- Disable, warn, or only alarm.
 /Ess/Sustain                  <--- Indicates if any unit is in Sustain state
 /Ess/EnergyMeterInUse         <--- 1 if all units use the energy meter, else 0
+/Settings/EnergyMeterEnable   <--- 1 if all units are configured to use the
+                                   energy meter, else 0. Read-only, configured
+                                   with VictronConnect.
 
 ```
 
